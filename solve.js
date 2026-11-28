@@ -1,218 +1,193 @@
 // Fast drop-in for makefun-diff 1.0.0.
 //
-// run(input) returns, for { old, new }, exactly the patch makefun-diff 1.0.0
-// returns: one JSON string, "makefun-diff/1 old=N new=M hunks=H deleted=D
-// inserted=I" and the hunks. The edit script is Myers's greedy search with
-// make.fun's tie-break (a deletion wins a tie against an insertion), after
-// the common prefix and the common suffix are trimmed.
+// Same answer, byte for byte: lines are cut after every "\n" (a "\r" is part
+// of its line, a last line without "\n" is a line too); the common prefix is
+// kept, then the common suffix of what is left; between them Myers's greedy
+// search keeps, on each diagonal, the path reaching furthest into the old
+// text, a deletion winning a tie against an insertion, never stepping past
+// either text's end, and following every run of equal lines as far as it
+// goes; the first path to reach both ends is the script. The patch header,
+// hunk grouping (3 kept lines of context, runs at most 6 kept lines apart
+// sharing a hunk), deletion-before-insertion ordering, and the "%" marker
+// for a line that ends its text without a newline all match the reference.
 //
-// Speed comes from three choices, none of which changes the answer:
-//   1. Lines are interned to small integers once, so the search compares
-//      integers, never strings.
-//   2. The search runs on typed arrays and allocates nothing per step: no
-//      path objects, no per-step closures. The furthest-reach table of every
-//      depth lives in one growing Int32Array, at offset d*(d+1) for depth d, so
-//      the backtrack that rebuilds the script reads the same numbers the
-//      forward search wrote.
-//   3. The patch is built by pushing pieces into one array and joining once.
+// Speed comes from three changes of representation, not from a different
+// answer:
+//   1. Lines are interned once per case: every distinct line body gets one
+//      small integer id, shared by both texts, so every comparison in the
+//      search is one integer compare instead of a string compare. The id's
+//      low bit records whether the line ends with "\n", so two lines are
+//      equal exactly when their ids are equal.
+//   2. The search runs on Int32Arrays. Only the furthest x reached on each
+//      diagonal is kept, one row per edit count d, packed in a single flat
+//      buffer (row d starts at d*(d+1)/2 and holds d+1 entries, one per
+//      diagonal, indexed by j = (k+d)/2). The script is recovered by
+//      walking those rows backwards and re-applying the same choice rule,
+//      so no per-step path objects are ever allocated.
+//   3. The patch is rendered by pushing op, line body and newline pieces
+//      into one array and joining once, with no per-line concatenation.
 //
-// Nothing is cached from one case to the next: every run() call builds its
-// own tables and forgets them. The work is deterministic: same input, same
-// bytes out, every time.
+// Nothing is kept between run() calls: every table and buffer is built
+// fresh per case, so each case is answered alone.
 
-/** The kept lines a hunk shows before and after each change run. */
 const CONTEXT = 3;
-
-/** Run kinds, as the patch writes them. */
 const KEEP = 0;
 const DELETE = 1;
 const INSERT = 2;
 
-/**
- * Split a text into its lines and intern each one.
- * A line keeps its "\n" (the last line has none when the text does not end
- * in one). The empty text has no lines; "\n" has one, an empty line.
- * `lines` takes the strings, `ids` their integer ids, shared with the other
- * text through `map` so equal lines get equal ids.
- */
-function tokenize(text, lines, ids, map) {
-  const len = text.length;
-  let start = 0;
-  for (;;) {
-    const cut = text.indexOf('\n', start);
-    if (cut === -1) break;
-    const line = text.slice(start, cut + 1);
-    lines.push(line);
-    let id = map.get(line);
-    if (id === undefined) {
-      id = map.size;
-      map.set(line, id);
+/** A text's lines as integer ids, interned through the shared table. */
+function tokenize(text, table, spellings) {
+  const parts = text.split('\n');
+  const last = parts.length - 1;
+  const hasLast = parts[last] !== '';
+  const out = new Int32Array(hasLast ? last + 1 : last);
+  for (let i = 0; i < last; i++) {
+    let base = table.get(parts[i]);
+    if (base === undefined) {
+      base = spellings.length;
+      table.set(parts[i], base);
+      spellings.push(parts[i]);
     }
-    ids.push(id);
-    start = cut + 1;
+    out[i] = base << 1;
   }
-  if (start < len) {
-    const line = text.slice(start);
-    lines.push(line);
-    let id = map.get(line);
-    if (id === undefined) {
-      id = map.size;
-      map.set(line, id);
+  if (hasLast) {
+    let base = table.get(parts[last]);
+    if (base === undefined) {
+      base = spellings.length;
+      table.set(parts[last], base);
+      spellings.push(parts[last]);
     }
-    ids.push(id);
+    out[last] = (base << 1) | 1;
   }
+  return out;
 }
 
 /**
- * The edit runs of the middle region, as [kind, count] pairs in order.
- * A and B are the interned middle lines. The search is Myers's greedy one:
- * for each depth d and each diagonal k = x - y from -d to d, the furthest
- * point is one old line past the (d-1)-point on k-1 (a deletion) or one new
- * line past the (d-1)-point on k+1 (an insertion), whichever reaches further
- * into the old text, the deletion when both reach the same point; a move
- * past either text's end is no candidate, and no edge diagonal is pruned.
- * From that point the path follows equal lines as far as they go. The first
- * path to reach both ends is the script.
+ * The edit script of a into b as runs [kind, count] (kind 0 keep, 1 delete,
+ * 2 insert), in order. Runs the forward search, storing one row of furthest
+ * reaches per edit count, then walks those rows backwards.
  */
-function middleRuns(A, B) {
-  const N = A.length;
-  const M = B.length;
-  if (N === 0 && M === 0) return [];
+function searchRuns(a, b) {
+  const n = a.length;
+  const m = b.length;
+  // Flat V history: row d starts at d*(d+1)/2, holds d+1 entries, entry j
+  // is the furthest x on diagonal k = 2j - d (-1 when unreachable).
+  let cap = 1 << 20;
+  let buf = new Int32Array(cap);
+  const totalThrough = (d) => ((d + 1) * (d + 2)) / 2;
 
-  // hist holds every depth's furthest-reach table in one array: depth d
-  // starts at d*(d+1) and holds 2d+1 entries, indexed by k + d. It grows;
-  // every entry a depth needs is written before it is read. It starts big
-  // and grows fourfold, so the copying stays a small share of the run.
-  let hist = new Int32Array(1 << 20);
-  const need = (d) => {
-    const end = (d + 1) * (d + 1);
-    if (end <= hist.length) return;
-    let cap = hist.length;
-    while (cap < end) cap *= 4;
-    const grown = new Int32Array(cap);
-    grown.set(hist);
-    hist = grown;
-  };
-
-  // Depth 0: the snake from (0, 0).
+  // d = 0: the snake from the first lines. (The y < m check is subsumed:
+  // an out-of-range Int32Array read is undefined, never equal to a line id.)
   let x = 0;
-  while (x < N && x < M && A[x] === B[x]) x++;
-  need(0);
-  hist[0] = x;
-  if (x === N && x === M) return x > 0 ? [[KEEP, x]] : [];
+  while (x < n && a[x] === b[x]) x++;
+  buf[0] = x;
 
-  const maxD = N + M;
-  let D = -1;
-  let kEnd = 0;
-  outer: for (let d = 1; d <= maxD; d++) {
-    need(d);
-    const H = hist;
-    const base = d * (d + 1);
-    const prevBase = (d - 1) * d;
-    // The insertion source of one diagonal is the deletion source of the
-    // diagonal two on, so carry it forward instead of reading it twice.
-    let delSrc = -1; // no deletion source on k = -d
-    let insSrc = H[prevBase - d + 1];
-    for (let k = -d; k <= d; k += 2) {
-      // Deletion: one old line past the (d-1)-point on k-1. Valid while the
-      // line it consumes exists.
-      const delX = delSrc >= 0 && delSrc < N ? delSrc + 1 : -1;
-      // Insertion: one new line past the (d-1)-point on k+1. Only k < d has
-      // one. Valid while the line it consumes exists: its new index is
-      // insSrc - k - 1.
-      const insX = k < d && insSrc >= 0 && insSrc - k <= M ? insSrc : -1;
-      if (delX < 0 && insX < 0) {
-        H[base + k] = -1;
-      } else {
-        // Further into the old text wins; a tie is the deletion's.
-        let cx = delX >= insX ? delX : insX;
-        let cy = cx - k;
-        while (cx < N && cy < M && A[cx] === B[cy]) {
-          cx++;
-          cy++;
+  let dist = 0;
+  let finalK = 0;
+  if (x !== n || x !== m) {
+    let prevBase = 0;
+    let reached = false;
+    for (let d = 1; !reached; d++) {
+      if (totalThrough(d) > cap) {
+        let next = cap;
+        while (next < totalThrough(d)) next *= 2;
+        const grown = new Int32Array(next);
+        grown.set(buf);
+        buf = grown;
+        cap = next;
+      }
+      const base = prevBase + d;
+      // k runs -d, -d+2, ..., d; the down candidate of step j is the up
+      // candidate of step j-1, so carry it forward instead of reloading it.
+      let down = -1;
+      let k = -d;
+      for (let j = 0; j <= d; j++, k += 2) {
+        const up = j < d ? buf[prevBase + j] : -1;
+        // Furthest x wins; a deletion wins a tie, so the insertion only
+        // replaces it when strictly further into the old text.
+        let at = -1;
+        if (down !== -1 && down < n) at = down + 1;
+        if (up !== -1 && up - (k + 1) < m && up > at) at = up;
+        down = up;
+        if (at === -1) {
+          buf[base + j] = -1;
+          continue;
         }
-        H[base + k] = cx;
-        if (cx === N && k === N - M) {
-          D = d;
-          kEnd = k;
-          break outer;
+        while (at < n && a[at] === b[at - k]) at++;
+        const y = at - k;
+        buf[base + j] = at;
+        if (at === n && y === m) {
+          dist = d;
+          finalK = k;
+          reached = true;
+          break;
         }
       }
-      delSrc = insSrc;
-      insSrc = H[prevBase + k + 3];
+      prevBase = base;
     }
   }
-  if (D < 0) throw new Error('makefun-diff: the search ended without reaching both ends');
 
-  // Backtrack from (D, kEnd) at (N, M). At each depth the move is the one
-  // the forward search took there, recomputed from the same two numbers;
-  // the snake after it is the gap between the move's landing point and the
-  // point the search reached, so no line is walked twice.
-  const rev = [];
-  const push = (kind, count) => {
-    const last = rev[rev.length - 1];
-    if (last !== undefined && last[0] === kind) last[1] += count;
-    else rev.push([kind, count]);
-  };
-  let d = D;
-  let k = kEnd;
-  let px = N;
-  while (d > 0) {
-    const prevBase = (d - 1) * d;
-    let delX = -1;
-    if (k > -d) {
-      const fromDel = hist[prevBase + k - 1];
-      if (fromDel >= 0 && fromDel < N) delX = fromDel + 1;
-    }
-    let insX = -1;
-    if (k < d) {
-      const fromIns = hist[prevBase + k + 1];
-      if (fromIns >= 0 && fromIns - k <= M) insX = fromIns;
-    }
-    if (delX < 0 && insX < 0) throw new Error('makefun-diff: the backtrack lost its path');
-    const isDel = delX >= insX;
-    const xMove = isDel ? delX : insX;
-    const keep = px - xMove;
-    if (keep > 0) push(KEEP, keep);
-    push(isDel ? DELETE : INSERT, 1);
-    if (isDel) {
-      px = xMove - 1;
-      k = k - 1;
+  // Backtrack: re-apply the same choice at each step, from the end.
+  const revKind = [];
+  const revCount = [];
+  let cx = n;
+  let ck = finalK;
+  for (let d = dist; d >= 1; d--) {
+    const prevBase = ((d - 1) * d) / 2;
+    const j = (ck + d) >> 1;
+    const down = j > 0 ? buf[prevBase + j - 1] : -1;
+    const up = j < d ? buf[prevBase + j] : -1;
+    const canDelete = down !== -1 && down < n;
+    const canInsert = up !== -1 && up - (ck + 1) < m;
+    let deleted;
+    let preX;
+    let prevX;
+    let prevK;
+    if (canDelete && (!canInsert || down + 1 >= up)) {
+      deleted = true;
+      preX = down + 1;
+      prevX = down;
+      prevK = ck - 1;
     } else {
-      px = xMove;
-      k = k + 1;
+      deleted = false;
+      preX = up;
+      prevX = up;
+      prevK = ck + 1;
     }
-    d--;
+    const snake = cx - preX;
+    if (snake > 0) {
+      revKind.push(KEEP);
+      revCount.push(snake);
+    }
+    revKind.push(deleted ? DELETE : INSERT);
+    revCount.push(1);
+    cx = prevX;
+    ck = prevK;
   }
-  // Depth 0's snake, from (0, 0) to the point the loop left.
-  if (px > 0) push(KEEP, px);
-  rev.reverse();
-  return rev;
+  if (cx > 0) {
+    revKind.push(KEEP);
+    revCount.push(cx);
+  }
+  const runs = [];
+  for (let i = revKind.length - 1; i >= 0; i--) {
+    const kind = revKind[i];
+    const count = revCount[i];
+    const last = runs[runs.length - 1];
+    if (last !== undefined && last[0] === kind) last[1] += count;
+    else runs.push([kind, count]);
+  }
+  return runs;
 }
 
-/** A line as the patch writes it: op, the line, and "%" on a line of its own when the line had no newline. */
-function written(out, op, line) {
-  if (line.charCodeAt(line.length - 1) === 10) {
-    out.push(op, line);
-  } else {
-    out.push(op, line, '\n%\n');
-  }
-}
-
-/** make.fun's own patch of input.old into input.new. */
+/** makefun-diff 1.0.0's answer for one case's input. */
 export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('makefun-diff: the input is { old, new }, two strings');
   }
-  const map = new Map();
-  const aLines = [];
-  const bLines = [];
-  const aIds = [];
-  const bIds = [];
-  tokenize(input.old, aLines, aIds, map);
-  tokenize(input.new, bLines, bIds, map);
-  const a = Int32Array.from(aIds);
-  const b = Int32Array.from(bIds);
+  const table = new Map();
+  const spellings = [];
+  const a = tokenize(input.old, table, spellings);
+  const b = tokenize(input.new, table, spellings);
   const n = a.length;
   const m = b.length;
 
@@ -221,10 +196,9 @@ export function run(input) {
   while (prefix < n && prefix < m && a[prefix] === b[prefix]) prefix++;
   let suffix = 0;
   while (suffix < n - prefix && suffix < m - prefix && a[n - 1 - suffix] === b[m - 1 - suffix]) suffix++;
-
   const runs = [];
   if (prefix > 0) runs.push([KEEP, prefix]);
-  runs.push(...middleRuns(a.subarray(prefix, n - suffix), b.subarray(prefix, m - suffix)));
+  runs.push(...searchRuns(a.subarray(prefix, n - suffix), b.subarray(prefix, m - suffix)));
   if (suffix > 0) runs.push([KEEP, suffix]);
 
   // The change runs: each a stretch of deletions and insertions between two
@@ -266,6 +240,11 @@ export function run(input) {
   }
 
   const out = [`makefun-diff/1 old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`];
+  // A line as the patch writes it: its op, the line body, a newline, and "%"
+  // on a line of its own when the line had none (low bit of the id set).
+  const emit = (op, id) => {
+    out.push(op, spellings[id >> 1], (id & 1) === 1 ? '\n%\n' : '\n');
+  };
   for (const h of hunks) {
     const first = h[0];
     const last = h[h.length - 1];
@@ -277,12 +256,12 @@ export function run(input) {
     out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
     let at = oldStart;
     for (const c of h) {
-      for (; at < c.o; at++) written(out, '=', aLines[at]);
-      for (let i = 0; i < c.dels; i++) written(out, '-', aLines[c.o + i]);
-      for (let i = 0; i < c.ins; i++) written(out, '+', bLines[c.p + i]);
+      for (; at < c.o; at++) emit('=', a[at]);
+      for (let i = 0; i < c.dels; i++) emit('-', a[c.o + i]);
+      for (let i = 0; i < c.ins; i++) emit('+', b[c.p + i]);
       at = c.o + c.dels;
     }
-    for (; at < oldEnd; at++) written(out, '=', aLines[at]);
+    for (; at < oldEnd; at++) emit('=', a[at]);
   }
   return out.join('');
 }
